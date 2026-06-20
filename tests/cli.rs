@@ -616,6 +616,8 @@ async fn render_auto_debug_reports_renderer_failure_reason() {
         .arg("--render=auto")
         .arg("--json")
         .arg("--debug")
+        .arg("--user-agent")
+        .arg("ChidoriTest/2.0")
         .env(
             "CHIDORI_RENDER_COMMAND",
             "chidori-renderer-command-that-does-not-exist",
@@ -1246,6 +1248,93 @@ async fn debug_classifies_spa_shell_extraction_failures() {
         .stderr(predicate::str::contains(
             "debug: extraction failed: spa-shell",
         ));
+}
+
+#[tokio::test]
+async fn debug_does_not_repeat_extraction_failure_on_bot_retry() {
+    let server = MockServer::start().await;
+    let shell = r#"
+        <html><head><title>Client App</title></head>
+        <body><div id="root"></div><script src="/assets/app.js"></script></body></html>
+    "#;
+    Mock::given(method("GET"))
+        .and(path("/app"))
+        .and(header("user-agent", DEFAULT_USER_AGENT))
+        .respond_with(html_response(shell))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/app"))
+        .and(header("user-agent", BOT_USER_AGENT))
+        .respond_with(html_response(shell))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut cmd = Command::cargo_bin("chidori").unwrap();
+    let output = cmd
+        .arg(format!("{}/app", server.uri()))
+        .arg("--debug")
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr
+            .matches("debug: extraction failed: spa-shell")
+            .count(),
+        1,
+        "expected one extraction failure log\n\n{stderr}"
+    );
+    assert!(stderr.contains("debug: retrying with bot user-agent"));
+}
+
+#[tokio::test]
+async fn json_debug_keeps_structured_diagnostics_off_stderr() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/bot-debug-json"))
+        .and(header("user-agent", DEFAULT_USER_AGENT))
+        .respond_with(html_response(
+            r#"<html><head><title>Bot Debug JSON</title></head><body><div id="app"></div><script>hydrate()</script></body></html>"#,
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/bot-debug-json"))
+        .and(header("user-agent", BOT_USER_AGENT))
+        .respond_with(html_response(
+            r#"
+            <html><head><title>Bot Debug JSON</title></head><body>
+# Bot Debug JSON
+
+This fallback markdown body came from the bot user agent.
+            </body></html>
+            "#,
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut cmd = Command::cargo_bin("chidori").unwrap();
+    let output = cmd
+        .arg(format!("{}/bot-debug-json", server.uri()))
+        .arg("--json")
+        .arg("--debug")
+        .output()
+        .unwrap();
+
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("debug:"),
+        "expected structured debug JSON without stderr debug lines\n\n{stderr}"
+    );
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["debug"]["fallbacks"][0], "bot-user-agent");
 }
 
 #[tokio::test]

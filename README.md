@@ -187,7 +187,7 @@ CHIDORI_RENDER_COMMAND=/path/to/render-page chidori https://example.com --render
 `--json` prints metadata plus `markdown` as JSON. Metadata includes `url`,
 `finalUrl`, `canonicalUrl`, `domain`, title/description fields, `metaTags`,
 `schemaOrgData`, and `wordCount`. With `--json --debug`, stdout also includes a
-`debug` object; human-readable debug lines still go to stderr.
+`debug` object. Human-readable `debug:` lines go to stderr for `--debug` only.
 
 `--render=auto` is an optional fallback for JavaScript-heavy pages. When static
 extraction fails or only finds a short app shell, `chidori` runs
