@@ -4,6 +4,7 @@ use crate::fetcher::{
 };
 use clap::{Parser, ValueEnum};
 use scraper::Selector;
+use std::collections::HashSet;
 use std::fmt;
 use std::fs;
 use std::io::{self, Read};
@@ -18,6 +19,43 @@ use url::Url;
 use std::os::unix::process::CommandExt;
 
 const RENDERER_STDERR_LIMIT: usize = 64 * 1024;
+
+struct DebugLog {
+    enabled: bool,
+    stderr_progress: bool,
+    seen: HashSet<String>,
+}
+
+impl DebugLog {
+    fn new(config: &RunConfig) -> Self {
+        Self {
+            enabled: config.debug,
+            stderr_progress: config.debug && !config.json,
+            seen: HashSet::new(),
+        }
+    }
+
+    fn emit(&mut self, message: impl Into<String>) {
+        if !self.enabled {
+            return;
+        }
+        let message = message.into();
+        if self.seen.insert(message.clone()) {
+            eprintln!("{message}");
+        }
+    }
+
+    fn emit_progress(&mut self, message: impl Into<String>) {
+        if !self.stderr_progress {
+            return;
+        }
+        self.emit(message);
+    }
+    #[cfg(test)]
+    fn emitted_count(&self) -> usize {
+        self.seen.len()
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "chidori")]
@@ -246,6 +284,7 @@ fn parse_document_with_profile(html: String, url: Url) -> (crate::document::Pars
 pub async fn run(cli: Cli) -> Result<(), ChidoriError> {
     let started = Instant::now();
     let config = RunConfig::try_from(cli)?;
+    let mut debug_log = DebugLog::new(&config);
     let fetch_config = FetchConfig {
         timeout: Duration::from_millis(config.timeout),
         max_bytes: 5 * 1024 * 1024,
@@ -258,19 +297,18 @@ pub async fn run(cli: Cli) -> Result<(), ChidoriError> {
     let mut page = match load_input(&config, &fetch_config).await {
         Ok(page) => page,
         Err(error) => {
-            if config.debug {
-                eprintln!("debug: fetch failed: {}", classify_fetch_failure(&error));
-            }
+            debug_log.emit(format!(
+                "debug: fetch failed: {}",
+                classify_fetch_failure(&error)
+            ));
             return Err(error);
         }
     };
-    if config.debug {
-        eprintln!(
-            "debug: fetched {} in {} ms",
-            page.final_url,
-            started.elapsed().as_millis()
-        );
-    }
+    debug_log.emit_progress(format!(
+        "debug: fetched {} in {} ms",
+        page.final_url,
+        started.elapsed().as_millis()
+    ));
 
     let (mut doc, parse_ms) =
         parse_document_with_profile(page.body, document_url(&config, &page.final_url));
@@ -282,21 +320,17 @@ pub async fn run(cli: Cli) -> Result<(), ChidoriError> {
             extraction
         }
         Err(ChidoriError::ExtractionFailed) => {
-            if config.debug {
-                eprintln!(
-                    "debug: extraction failed: {}",
-                    classify_extraction_failure(&doc)
-                );
-            }
+            debug_log.emit(format!(
+                "debug: extraction failed: {}",
+                classify_extraction_failure(&doc)
+            ));
 
             if !config.input_source.is_url() {
                 return Err(ChidoriError::ExtractionFailed);
             }
 
             if config.render == RenderFallback::Auto {
-                if config.debug {
-                    eprintln!("debug: retrying with external renderer");
-                }
+                debug_log.emit("debug: retrying with external renderer");
                 let input_url = config
                     .input_source
                     .url()
@@ -318,15 +352,15 @@ pub async fn run(cli: Cli) -> Result<(), ChidoriError> {
                                 extraction
                             }
                             Err(error) if config.user_agent.is_none() => {
-                                if config.debug {
-                                    eprintln!("debug: rendered extraction failed: {error}");
-                                }
+                                debug_log
+                                    .emit(format!("debug: rendered extraction failed: {error}"));
                                 fallback_steps.push("bot-user-agent".to_string());
                                 retry_with_bot_user_agent(
                                     &config,
                                     &fetch_config,
                                     &mut page.final_url,
                                     &mut doc,
+                                    &mut debug_log,
                                 )
                                 .await?
                             }
@@ -335,30 +369,44 @@ pub async fn run(cli: Cli) -> Result<(), ChidoriError> {
                     }
                     Err(error) if config.user_agent.is_none() => {
                         let renderer_failure = renderer_failure_diagnostic(&error);
-                        if config.debug {
-                            eprintln!("debug: {renderer_failure}");
-                        }
-                        renderer_failures.push(renderer_failure);
+                        renderer_failures.push(renderer_failure.clone());
                         fallback_steps.push("bot-user-agent".to_string());
-                        retry_with_bot_user_agent(
+                        match retry_with_bot_user_agent(
                             &config,
                             &fetch_config,
                             &mut page.final_url,
                             &mut doc,
+                            &mut debug_log,
                         )
-                        .await?
+                        .await
+                        {
+                            Ok(extraction) => {
+                                if !config.json {
+                                    debug_log.emit(format!("debug: {renderer_failure}"));
+                                }
+                                extraction
+                            }
+                            Err(error) => {
+                                debug_log.emit(format!("debug: {renderer_failure}"));
+                                return Err(error);
+                            }
+                        }
                     }
                     Err(error) => {
-                        if config.debug {
-                            eprintln!("debug: {}", renderer_failure_diagnostic(&error));
-                        }
+                        debug_log.emit(format!("debug: {}", renderer_failure_diagnostic(&error)));
                         return Err(error);
                     }
                 }
             } else if config.user_agent.is_none() {
                 fallback_steps.push("bot-user-agent".to_string());
-                retry_with_bot_user_agent(&config, &fetch_config, &mut page.final_url, &mut doc)
-                    .await?
+                retry_with_bot_user_agent(
+                    &config,
+                    &fetch_config,
+                    &mut page.final_url,
+                    &mut doc,
+                    &mut debug_log,
+                )
+                .await?
             } else {
                 return Err(ChidoriError::ExtractionFailed);
             }
@@ -385,13 +433,11 @@ pub async fn run(cli: Cli) -> Result<(), ChidoriError> {
     }
 
     metadata.word_count = markdown.split_whitespace().count();
-    if config.debug {
-        eprintln!(
-            "debug: extracted {} words in {} ms",
-            metadata.word_count,
-            started.elapsed().as_millis()
-        );
-    }
+    debug_log.emit_progress(format!(
+        "debug: extracted {} words in {} ms",
+        metadata.word_count,
+        started.elapsed().as_millis()
+    ));
 
     let mode = if config.json {
         crate::output::RenderMode::Json
@@ -429,10 +475,9 @@ async fn retry_with_bot_user_agent(
     fetch_config: &FetchConfig,
     final_url: &mut Url,
     doc: &mut crate::document::ParsedDocument,
+    debug_log: &mut DebugLog,
 ) -> Result<ExtractionResult, ChidoriError> {
-    if config.debug {
-        eprintln!("debug: retrying with bot user-agent");
-    }
+    debug_log.emit("debug: retrying with bot user-agent");
 
     let bot_fetch_config = FetchConfig {
         user_agent: BOT_USER_AGENT.to_string(),
@@ -455,12 +500,10 @@ async fn retry_with_bot_user_agent(
                     Ok(extraction)
                 }
                 Err(_) => {
-                    if config.debug {
-                        eprintln!(
-                            "debug: extraction failed: {}",
-                            classify_extraction_failure(&bot_doc)
-                        );
-                    }
+                    debug_log.emit(format!(
+                        "debug: extraction failed: {}",
+                        classify_extraction_failure(&bot_doc)
+                    ));
                     Err(ChidoriError::ExtractionFailed)
                 }
             }
@@ -1001,6 +1044,57 @@ mod tests {
             windows_process_tree_kill_args(1234),
             vec!["/PID", "1234", "/T", "/F"]
         );
+    }
+
+    #[test]
+    fn debug_log_deduplicates_identical_messages() {
+        let config = RunConfig {
+            input_source: InputSource::Url(Url::parse("https://example.com").unwrap()),
+            json: false,
+            output: None,
+            max_chars: None,
+            timeout: 10_000,
+            user_agent: None,
+            lang: None,
+            no_images: false,
+            content_patterns: true,
+            debug: true,
+            selector: None,
+            profile: false,
+            render: RenderFallback::Off,
+            source_url: None,
+        };
+        let mut debug_log = DebugLog::new(&config);
+
+        debug_log.emit("debug: extraction failed: spa-shell");
+        debug_log.emit("debug: extraction failed: spa-shell");
+
+        assert_eq!(debug_log.emitted_count(), 1);
+    }
+
+    #[test]
+    fn debug_log_skips_progress_messages_in_json_mode() {
+        let config = RunConfig {
+            input_source: InputSource::Url(Url::parse("https://example.com").unwrap()),
+            json: true,
+            output: None,
+            max_chars: None,
+            timeout: 10_000,
+            user_agent: None,
+            lang: None,
+            no_images: false,
+            content_patterns: true,
+            debug: true,
+            selector: None,
+            profile: false,
+            render: RenderFallback::Off,
+            source_url: None,
+        };
+        let mut debug_log = DebugLog::new(&config);
+
+        debug_log.emit_progress("debug: fetched https://example.com/ in 1 ms");
+
+        assert_eq!(debug_log.emitted_count(), 0);
     }
 
     #[tokio::test]

@@ -1216,6 +1216,72 @@ async fn debug_emits_diagnostics_to_stderr_without_polluting_stdout() {
 }
 
 #[tokio::test]
+async fn debug_does_not_repeat_extraction_failure_on_matching_bot_retry() {
+    let server = MockServer::start().await;
+    let shell = r#"
+        <html><head><title>Client App</title></head>
+        <body><div id="root"></div><script src="/assets/app.js"></script></body></html>
+    "#;
+    Mock::given(method("GET"))
+        .and(path("/app"))
+        .and(header("user-agent", DEFAULT_USER_AGENT))
+        .respond_with(html_response(shell))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/app"))
+        .and(header("user-agent", BOT_USER_AGENT))
+        .respond_with(html_response(shell))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut cmd = Command::cargo_bin("chidori").unwrap();
+    let output = cmd
+        .arg(format!("{}/app", server.uri()))
+        .arg("--debug")
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr
+            .matches("debug: extraction failed: spa-shell")
+            .count(),
+        1,
+        "expected one extraction failure line\n\n{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn json_debug_success_keeps_progress_logs_off_stderr() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/debug"))
+        .respond_with(html_response(
+            r#"<html><body><article><h1>Debug Article</h1><p>Debug body.</p></article></body></html>"#,
+        ))
+        .mount(&server)
+        .await;
+
+    let mut cmd = Command::cargo_bin("chidori").unwrap();
+    let output = cmd
+        .arg(format!("{}/debug", server.uri()))
+        .arg("--json")
+        .arg("--debug")
+        .output()
+        .unwrap();
+
+    assert!(output.status.success());
+    assert!(
+        output.stderr.is_empty(),
+        "expected structured debug only in JSON stdout\n\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test]
 async fn debug_classifies_spa_shell_extraction_failures() {
     let server = MockServer::start().await;
     let shell = r#"
