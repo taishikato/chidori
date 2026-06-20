@@ -282,11 +282,9 @@ pub async fn run(cli: Cli) -> Result<(), ChidoriError> {
             extraction
         }
         Err(ChidoriError::ExtractionFailed) => {
-            if config.debug {
-                eprintln!(
-                    "debug: extraction failed: {}",
-                    classify_extraction_failure(&doc)
-                );
+            let extraction_failure = classify_extraction_failure(&doc);
+            if config.debug && !will_retry_after_extraction_failure(&config) {
+                eprintln!("debug: extraction failed: {extraction_failure}");
             }
 
             if !config.input_source.is_url() {
@@ -677,6 +675,11 @@ fn render_command_parts(command: &str) -> Result<(String, Vec<String>), ChidoriE
     let args = command_parts.collect::<Vec<_>>();
 
     Ok((program, args))
+}
+
+fn will_retry_after_extraction_failure(config: &RunConfig) -> bool {
+    config.input_source.is_url()
+        && (config.render == RenderFallback::Auto || config.user_agent.is_none())
 }
 
 fn classify_extraction_failure(doc: &crate::document::ParsedDocument) -> &'static str {

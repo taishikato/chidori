@@ -1238,14 +1238,24 @@ async fn debug_classifies_spa_shell_extraction_failures() {
         .await;
 
     let mut cmd = Command::cargo_bin("chidori").unwrap();
-    cmd.arg(format!("{}/app", server.uri()))
+    let output = cmd
+        .arg(format!("{}/app", server.uri()))
         .arg("--debug")
-        .assert()
-        .failure()
-        .code(7)
-        .stderr(predicate::str::contains(
-            "debug: extraction failed: spa-shell",
-        ));
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(7));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("debug: extraction failed: spa-shell"),
+        "{stderr}"
+    );
+    assert_eq!(
+        stderr.matches("debug: extraction failed: spa-shell").count(),
+        1,
+        "expected one extraction failure line after bot retry\n\n{stderr}"
+    );
 }
 
 #[tokio::test]
