@@ -52,13 +52,10 @@ pub async fn fetch_url(url: &Url, config: &FetchConfig) -> Result<FetchedPage, C
         request = request.header(ACCEPT_LANGUAGE, lang);
     }
 
-    let response = request.send().await.map_err(|error| {
-        if error.is_timeout() {
-            ChidoriError::Timeout(config.timeout.as_millis() as u64)
-        } else {
-            ChidoriError::FetchFailed(error.to_string())
-        }
-    })?;
+    let response = request
+        .send()
+        .await
+        .map_err(|error| map_reqwest_error(error, config))?;
 
     let final_url = response.url().clone();
     if !response.status().is_success() {
@@ -101,13 +98,11 @@ async fn read_limited_body(
     config: &FetchConfig,
 ) -> Result<Vec<u8>, ChidoriError> {
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|error| {
-        if error.is_timeout() {
-            ChidoriError::Timeout(config.timeout.as_millis() as u64)
-        } else {
-            ChidoriError::FetchFailed(error.to_string())
-        }
-    })? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| map_reqwest_error(error, config))?
+    {
         let actual = body.len() as u64 + chunk.len() as u64;
         if actual > config.max_bytes {
             return Err(ChidoriError::TooLarge(actual, config.max_bytes));
@@ -116,6 +111,14 @@ async fn read_limited_body(
     }
 
     Ok(body)
+}
+
+fn map_reqwest_error(error: reqwest::Error, config: &FetchConfig) -> ChidoriError {
+    if error.is_timeout() {
+        ChidoriError::Timeout(config.timeout.as_millis() as u64)
+    } else {
+        ChidoriError::FetchFailed(error.to_string())
+    }
 }
 
 fn is_supported_html_content_type(content_type: &str) -> bool {
